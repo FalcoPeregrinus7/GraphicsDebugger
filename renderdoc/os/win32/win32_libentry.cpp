@@ -119,6 +119,13 @@ static BOOL add_hooks()
 
   LibraryHooks::RegisterHooks();
 
+  // Keep the injected capture module resident for the lifetime of the target process. Anti-cheat
+  // cleanup that unloads unknown modules would otherwise leave the patched entry points pointing
+  // at freed code.
+  HMODULE pinned = NULL;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                     (LPCWSTR)&add_hooks, &pinned);
+
   return TRUE;
 }
 

@@ -328,7 +328,8 @@ private:
   {
     if(text.contains("tinecmatoolcmd.exe") || text.contains("qtinecmatool.exe") ||
        text.contains("platformprocess.exe") || text.contains("qbblink") ||
-       text.contains("crashpad_handler"))
+       text.contains("crashpad_handler") || text.contains("ace-setup") ||
+       text.contains("anticheatexpert") || text.contains("sguard"))
     {
       return true;
     }

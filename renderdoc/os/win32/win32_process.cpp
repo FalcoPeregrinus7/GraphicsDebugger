@@ -153,14 +153,20 @@ void Process::ApplyEnvironmentModification()
 
 rdcstr Process::GetEnvVariable(const rdcstr &name)
 {
-  DWORD len = GetEnvironmentVariableA(name.c_str(), NULL, 0);
-  if(len == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+  // Use the wide-character API so Unicode variable names and values survive the round trip.
+  // The ANSI variant converts the UTF-8 name through the active code page, which corrupts
+  // non-ASCII names and loses characters outside that code page.
+  rdcwstr wname = StringFormat::UTF82Wide(name);
+  DWORD len = GetEnvironmentVariableW(wname.c_str(), NULL, 0);
+  if(len == 0)
     return rdcstr();
 
-  rdcstr ret;
-  ret.resize(len + 1);
+  rdcwstr wvalue(len);
+  DWORD copied = GetEnvironmentVariableW(wname.c_str(), wvalue.data(), len);
+  if(copied == 0 || copied > len)
+    return rdcstr();
 
-  GetEnvironmentVariableA(name.c_str(), ret.data(), len);
+  rdcstr ret = StringFormat::Wide2UTF8(wvalue);
   ret.trim();
   return ret;
 }

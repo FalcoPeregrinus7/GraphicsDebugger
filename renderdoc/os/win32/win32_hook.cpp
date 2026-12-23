@@ -34,6 +34,7 @@
 #include "common/common.h"
 #include "common/formatting.h"
 #include "common/threading.h"
+#include "core/core.h"
 #include "hooks/hooks.h"
 #include "os/os_specific.h"
 #include "strings/string_utils.h"
@@ -44,6 +45,48 @@
 #endif
 
 #define VERBOSE_DEBUG_HOOK OPTION_OFF
+
+#ifndef LDR_DLL_NOTIFICATION_REASON_LOADED
+#define LDR_DLL_NOTIFICATION_REASON_LOADED 1
+#define LDR_DLL_NOTIFICATION_REASON_UNLOADED 2
+#endif
+
+struct RDOC_UNICODE_STRING
+{
+  USHORT Length;
+  USHORT MaximumLength;
+  PWSTR Buffer;
+};
+
+struct RDOC_LDR_DLL_LOADED_NOTIFICATION_DATA
+{
+  ULONG Flags;
+  const RDOC_UNICODE_STRING *FullDllName;
+  const RDOC_UNICODE_STRING *BaseDllName;
+  PVOID DllBase;
+  ULONG SizeOfImage;
+};
+
+struct RDOC_LDR_DLL_UNLOADED_NOTIFICATION_DATA
+{
+  ULONG Flags;
+  const RDOC_UNICODE_STRING *FullDllName;
+  const RDOC_UNICODE_STRING *BaseDllName;
+  PVOID DllBase;
+  ULONG SizeOfImage;
+};
+
+union RDOC_LDR_DLL_NOTIFICATION_DATA
+{
+  RDOC_LDR_DLL_LOADED_NOTIFICATION_DATA Loaded;
+  RDOC_LDR_DLL_UNLOADED_NOTIFICATION_DATA Unloaded;
+};
+
+typedef VOID(CALLBACK *PFN_RDOC_LDR_DLL_NOTIFICATION)(
+    ULONG NotificationReason, const RDOC_LDR_DLL_NOTIFICATION_DATA *NotificationData, PVOID Context);
+typedef LONG(NTAPI *PFN_LdrRegisterDllNotification)(
+    ULONG Flags, PFN_RDOC_LDR_DLL_NOTIFICATION NotificationFunction, PVOID Context, PVOID *Cookie);
+typedef LONG(NTAPI *PFN_LdrUnregisterDllNotification)(PVOID Cookie);
 
 static uint64_t DelayImportThunkRVA(DWORD tableRVA, DWORD slot, DWORD thunkSize)
 {
@@ -221,7 +264,8 @@ struct CachedHookData
   std::map<rdcstr, DllHookset> DllHooks;
   HMODULE ownmodule = NULL;
   Threading::CriticalSection lock;
-  char lowername[512] = {};
+  int32_t hookAllActive = 0;
+  int32_t hookAllRescan = 0;
 
   std::set<rdcstr> ignores;
 
@@ -231,10 +275,22 @@ struct CachedHookData
   DWORD mainImportSize = 0;
   DWORD mainDelayImportRVA = 0;
   DWORD mainDelayImportSize = 0;
+  HMODULE mainModule = NULL;
+  DWORD mainImageSize = 0;
+  IMAGE_DATA_DIRECTORY mainDelayDir = {};
+  volatile bool mainHasGraphicsDelaySlots = false;
+  volatile bool mainD3D12DelayHooked = false;
   Threading::CriticalSection mainDelayLock;
   std::map<void *, void *> mainDelayTargets;
   bool mainDelayReadFailureLogged = false;
   std::function<HMODULE(const rdcstr &, HANDLE, DWORD)> libraryIntercept;
+
+  PVOID ldrNotifyCookie = NULL;
+  HANDLE watcherEvent = NULL;
+  HANDLE watcherThread = NULL;
+  DWORD watcherThreadId = 0;
+  int32_t watcherShutdown = 0;
+  int32_t dllLoadSeq = 0;
 
   int32_t posthooking = 0;
 
@@ -244,6 +300,9 @@ struct CachedHookData
       return;
 
     SCOPED_LOCK(mainDelayLock);
+    mainModule = module;
+    mainImageSize = imageSize;
+    mainDelayDir = directory;
     const DWORD savedError = GetLastError();
     auto read = [&](DWORD rva, void *output, SIZE_T size) {
       if(rva >= imageSize || size > imageSize - rva)
@@ -261,9 +320,13 @@ struct CachedHookData
       return success && copied == size;
     };
 
-    // Never resolve a delay import here. Once the application's own resolver has finished,
-    // registered exports can be hooked like ordinary imports. Keep unresolved trampolines
-    // and any third-party replacements intact.
+    // Delay slots that the application has already resolved to a registered export are hooked
+    // like ordinary imports. A slot that still points at the main image's delay-load trampoline
+    // is also hooked, if its import identity (name or ordinal) matches a registered export: the
+    // real export is looked up once and stored in the original pointer, then the slot is
+    // replaced so the first application call enters the wrapper directly. This makes the
+    // graphics takeover independent of any later module-load or polling thread. Third-party
+    // pointer replacements are left intact.
     for(DWORD index = 0; index < directory.Size / 32 && index < 64; index++)
     {
       struct DelayDescriptor
@@ -282,6 +345,8 @@ struct CachedHookData
          (_stricmp(library, "d3d12.dll") && _stricmp(library, "dxgi.dll")))
         continue;
 
+      mainHasGraphicsDelaySlots = true;
+
       for(DWORD slot = 0; slot < 256; slot++)
       {
         IMAGE_THUNK_DATA name = {}, target = {};
@@ -299,8 +364,10 @@ struct CachedHookData
           continue;
 
         rdcstr function;
-        if(IMAGE_SNAP_BY_ORDINAL(name.u1.Ordinal))
-          function = StringFormat::Fmt("ordinal:%u", (uint32_t)IMAGE_ORDINAL(name.u1.Ordinal));
+        const bool isOrdinal = IMAGE_SNAP_BY_ORDINAL(name.u1.Ordinal) != 0;
+        const uint32_t ordinal = isOrdinal ? (uint32_t)IMAGE_ORDINAL(name.u1.Ordinal) : 0;
+        if(isOrdinal)
+          function = StringFormat::Fmt("ordinal:%u", ordinal);
         else
         {
           char importedName[128] = {};
@@ -318,15 +385,34 @@ struct CachedHookData
         mainDelayTargets[entry] = address;
         LogGraphicsCreationCaller("main-delay-import-target", address);
 
-        HMODULE loadedLibrary = GetModuleHandleA(library);
         auto registered = DllHooks.find(strlower(rdcstr(library)));
-        if(!loadedLibrary || registered == DllHooks.end())
+        if(registered == DllHooks.end())
           continue;
+        HMODULE loadedLibrary = GetModuleHandleA(library);
+        if(!loadedLibrary)
+        {
+          // Only load the graphics library when a slot exists for it and we have hooks to match.
+          // This is the same library the application's own delay-load resolver would load.
+          loadedLibrary = LoadLibraryA(library);
+          if(!loadedLibrary)
+            continue;
+        }
+        FARPROC ordinalTarget =
+            isOrdinal ? GetProcAddress(loadedLibrary, (LPCSTR)(uintptr_t)ordinal) : NULL;
+
         for(FunctionHook &hook : registered->second.FunctionHooks)
         {
           FARPROC real = GetProcAddress(loadedLibrary, hook.function.c_str());
-          if(!real || (void *)real != address)
+          if(!real)
             continue;
+
+          // Match by import identity so an unresolved trampoline can be identified before the
+          // application has resolved the slot. For ordinals, compare the export addresses.
+          const bool identityMatches =
+              isOrdinal ? ((void *)ordinalTarget == (void *)real) : (function == hook.function);
+          if(!identityMatches)
+            continue;
+
           SCOPED_LOCK(lock);
           void **slotEntry = (void **)entry;
           // The resolver may have changed the entry since the read-only snapshot.
@@ -335,11 +421,36 @@ struct CachedHookData
           if(hook.orig && !*hook.orig)
             *hook.orig = (void *)real;
           bool already = false;
-          if(ApplyHook(hook, slotEntry, already, "main-image-delay-import", module, library))
-            RDCLOG(
-                "Graphics resolved delay hook installed: moduleBase=%p import=%s!%s entry=%p "
-                "real=%p hook=%p",
-                module, library, hook.function.c_str(), entry, real, hook.hook);
+          const bool unresolvedTrampoline =
+              uintptr_t(address) >= uintptr_t(module) &&
+              uintptr_t(address) < uintptr_t(module) + uintptr_t(imageSize);
+          if((void *)real == address)
+          {
+            if(ApplyHook(hook, slotEntry, already, "main-image-delay-import", module, library))
+            {
+              mainDelayTargets[entry] = hook.hook;
+              if(!_stricmp(library, "d3d12.dll") && hook.function == "D3D12CreateDevice")
+                mainD3D12DelayHooked = true;
+              RDCLOG(
+                  "Graphics resolved delay hook installed: moduleBase=%p import=%s!%s entry=%p "
+                  "real=%p hook=%p",
+                  module, library, hook.function.c_str(), entry, real, hook.hook);
+            }
+          }
+          else if(unresolvedTrampoline)
+          {
+            if(ApplyHook(hook, slotEntry, already, "main-image-unresolved-delay-import", module,
+                         library))
+            {
+              mainDelayTargets[entry] = hook.hook;
+              // Keep mainD3D12DelayHooked false so the watcher keeps its fast rescan window and
+              // can re-install the hook if the slot is later reverted.
+              RDCLOG(
+                  "Graphics unresolved delay hook installed: moduleBase=%p import=%s!%s entry=%p "
+                  "trampoline=%p real=%p hook=%p",
+                  module, library, hook.function.c_str(), entry, address, real, hook.hook);
+            }
+          }
           break;
         }
       }
@@ -347,11 +458,27 @@ struct CachedHookData
     SetLastError(savedError);
   }
 
+  void ScanMainDelayImports()
+  {
+    HMODULE mod = NULL;
+    IMAGE_DATA_DIRECTORY dir = {};
+    DWORD imgSize = 0;
+    {
+      SCOPED_LOCK(mainDelayLock);
+      mod = mainModule;
+      dir = mainDelayDir;
+      imgSize = mainImageSize;
+    }
+    if(mod && dir.VirtualAddress && dir.Size >= 32 && imgSize)
+      ProcessMainDelayImports(mod, dir, imgSize);
+  }
+
   void ApplyHooks(const char *modName, HMODULE module)
   {
+    char lowername[512] = {};
     {
       size_t i = 0;
-      while(modName[i])
+      while(modName[i] && i < sizeof(lowername) - 1)
       {
         lowername[i] = (char)tolower(modName[i]);
         i++;
@@ -795,8 +922,29 @@ static void HookAllModules()
   if(!s_HookData->hookAll)
     return;
 
-  ForAllModules(
-      [](const MODULEENTRY32 &me32) { s_HookData->ApplyHooks(me32.szModule, me32.hModule); });
+  // Never block another thread here: a nested LoadLibrary inside DllMain can hold the Windows
+  // loader lock, while ApplyHooks calls LoadLibraryW. Requesting a rescan avoids ABBA deadlocks.
+  if(Atomic::CmpExch32(&s_HookData->hookAllActive, 0, 1) != 0)
+  {
+    Atomic::CmpExch32(&s_HookData->hookAllRescan, 0, 1);
+    return;
+  }
+
+  for(;;)
+  {
+    do
+    {
+      Atomic::CmpExch32(&s_HookData->hookAllRescan, 1, 0);
+      ForAllModules(
+          [](const MODULEENTRY32 &me32) { s_HookData->ApplyHooks(me32.szModule, me32.hModule); });
+    } while(Atomic::CmpExch32(&s_HookData->hookAllRescan, 1, 0) != 0);
+
+    Atomic::CmpExch32(&s_HookData->hookAllActive, 1, 0);
+
+    if(Atomic::CmpExch32(&s_HookData->hookAllRescan, 0, 0) == 0 ||
+       Atomic::CmpExch32(&s_HookData->hookAllActive, 0, 1) != 0)
+      break;
+  }
 
   // check if we're already in this section of code, and if so don't go in again.
   int32_t prev = Atomic::CmpExch32(&s_HookData->posthooking, 0, 1);
@@ -1167,6 +1315,188 @@ void LibraryHooks::BeginHookRegistration()
   InitHookData();
 }
 
+static VOID CALLBACK LdrDllNotificationCallback(
+    ULONG NotificationReason, const RDOC_LDR_DLL_NOTIFICATION_DATA *NotificationData, PVOID Context)
+{
+  // Runs under the Windows loader lock: never allocate, log, or load libraries here.
+  if(NotificationReason != LDR_DLL_NOTIFICATION_REASON_LOADED || !s_HookData)
+    return;
+
+  if(NotificationData && NotificationData->Loaded.DllBase == s_HookData->ownmodule)
+    return;
+
+  Atomic::Inc32(&s_HookData->dllLoadSeq);
+  if(s_HookData->watcherEvent)
+    SetEvent(s_HookData->watcherEvent);
+}
+
+static DWORD WINAPI Win32HookWatcherThread(LPVOID)
+{
+  bool ldrRegistered = false;
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if(ntdll && s_HookData)
+  {
+    auto registerFn = (PFN_LdrRegisterDllNotification)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+    if(registerFn)
+    {
+      PVOID cookie = NULL;
+      if(registerFn(0, &LdrDllNotificationCallback, NULL, &cookie) == 0 && cookie)
+      {
+        s_HookData->ldrNotifyCookie = cookie;
+        ldrRegistered = true;
+      }
+    }
+  }
+
+  RDCLOG("Graphics hook watcher started: ldrNotify=%d mainHasGraphicsDelaySlots=%d",
+         ldrRegistered ? 1 : 0, s_HookData && s_HookData->mainHasGraphicsDelaySlots ? 1 : 0);
+
+  if(s_HookData && Atomic::CmpExch32(&s_HookData->watcherShutdown, 0, 0) == 0)
+    HookAllModules();
+
+  int32_t lastSeq = s_HookData ? Atomic::CmpExch32(&s_HookData->dllLoadSeq, 0, 0) : 0;
+  bool d3d12Observed = (GetModuleHandleA("d3d12.dll") != NULL);
+  bool dxgiObserved = (GetModuleHandleA("dxgi.dll") != NULL);
+  const ULONGLONG startTick = GetTickCount64();
+  ULONGLONG lastBeatTick = startTick;
+  ULONGLONG lastChildScanTick = 0;
+  const DWORD selfPid = GetCurrentProcessId();
+  std::set<DWORD> seenChildPids;
+  wchar_t selfExePath[MAX_PATH] = {};
+  GetModuleFileNameW(NULL, selfExePath, MAX_PATH - 1);
+  const wchar_t *selfExeName = wcsrchr(selfExePath, L'\\');
+  selfExeName = selfExeName ? selfExeName + 1 : selfExePath;
+
+  while(s_HookData && Atomic::CmpExch32(&s_HookData->watcherShutdown, 0, 0) == 0)
+  {
+    const bool fastPoll = s_HookData->mainHasGraphicsDelaySlots &&
+                          !s_HookData->mainD3D12DelayHooked &&
+                          (GetTickCount64() - startTick) < 120000ULL;
+    const DWORD timeout = fastPoll ? 10U : INFINITE;
+
+    WaitForSingleObject(s_HookData->watcherEvent, timeout);
+
+    if(!s_HookData || Atomic::CmpExch32(&s_HookData->watcherShutdown, 0, 0) != 0)
+      break;
+
+    bool needFullHook = false;
+    const int32_t seq = Atomic::CmpExch32(&s_HookData->dllLoadSeq, 0, 0);
+    if(seq != lastSeq)
+    {
+      lastSeq = seq;
+      needFullHook = true;
+    }
+
+    if(!d3d12Observed)
+    {
+      HMODULE d3d12Mod = GetModuleHandleA("d3d12.dll");
+      if(d3d12Mod)
+      {
+        d3d12Observed = true;
+        RDCLOG("Graphics hook watcher observed d3d12.dll loaded: module=%p", d3d12Mod);
+        needFullHook = true;
+      }
+    }
+
+    if(!dxgiObserved)
+    {
+      HMODULE dxgiMod = GetModuleHandleA("dxgi.dll");
+      if(dxgiMod)
+      {
+        dxgiObserved = true;
+        RDCLOG("Graphics hook watcher observed dxgi.dll loaded: module=%p", dxgiMod);
+        needFullHook = true;
+      }
+    }
+
+    if(needFullHook)
+      HookAllModules();
+    else if(s_HookData->mainHasGraphicsDelaySlots)
+      s_HookData->ScanMainDelayImports();
+
+    const ULONGLONG nowTick = GetTickCount64();
+    if(RenderDoc::Inst().GetCaptureOptions().hookIntoChildren &&
+       nowTick - lastChildScanTick >= 50ULL)
+    {
+      lastChildScanTick = nowTick;
+      HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if(snap != INVALID_HANDLE_VALUE)
+      {
+        PROCESSENTRY32W pe = {};
+        pe.dwSize = sizeof(pe);
+        if(Process32FirstW(snap, &pe))
+        {
+          do
+          {
+            if(pe.th32ParentProcessID == selfPid && pe.th32ProcessID != selfPid &&
+               seenChildPids.find(pe.th32ProcessID) == seenChildPids.end() &&
+               _wcsicmp(pe.szExeFile, selfExeName) == 0)
+            {
+              seenChildPids.insert(pe.th32ProcessID);
+              RDCLOG("Watcher detected unhooked same-exe child process: pid=%lu parent=%lu exe=%ls",
+                     pe.th32ProcessID, selfPid, pe.szExeFile);
+              rdcpair<RDResult, uint32_t> res = Process::InjectIntoProcess(
+                  (uint32_t)pe.th32ProcessID, {}, RenderDoc::Inst().GetCaptureFileTemplate(),
+                  RenderDoc::Inst().GetCaptureOptions(), false);
+              RDCLOG("Watcher child inject result: pid=%lu code=%u ident=%u msg=%s",
+                     pe.th32ProcessID, (uint32_t)res.first.code, res.second,
+                     res.first.message.c_str());
+              if(res.first == ResultCode::Succeeded)
+                RenderDoc::Inst().AddChildProcess((uint32_t)pe.th32ProcessID, res.second);
+            }
+          } while(Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+      }
+    }
+
+    if(nowTick - lastBeatTick >= 2000ULL)
+    {
+      lastBeatTick = nowTick;
+      RDCLOG("Graphics hook watcher heartbeat: elapsed=%llu seq=%d hooked=%d",
+             (unsigned long long)(nowTick - startTick), seq,
+             s_HookData->mainD3D12DelayHooked ? 1 : 0);
+    }
+  }
+
+  if(ntdll && s_HookData && s_HookData->ldrNotifyCookie)
+  {
+    auto unregisterFn =
+        (PFN_LdrUnregisterDllNotification)GetProcAddress(ntdll, "LdrUnregisterDllNotification");
+    if(unregisterFn)
+      unregisterFn(s_HookData->ldrNotifyCookie);
+    s_HookData->ldrNotifyCookie = NULL;
+  }
+
+  return 0;
+}
+
+static void StopWin32HookWatcher()
+{
+  if(!s_HookData)
+    return;
+
+  Atomic::CmpExch32(&s_HookData->watcherShutdown, 0, 1);
+
+  if(s_HookData->watcherEvent)
+    SetEvent(s_HookData->watcherEvent);
+
+  if(s_HookData->watcherThread)
+  {
+    if(GetCurrentThreadId() != s_HookData->watcherThreadId)
+      WaitForSingleObject(s_HookData->watcherThread, 2000);
+    CloseHandle(s_HookData->watcherThread);
+    s_HookData->watcherThread = NULL;
+    s_HookData->watcherThreadId = 0;
+  }
+
+  if(s_HookData->watcherEvent)
+  {
+    CloseHandle(s_HookData->watcherEvent);
+    s_HookData->watcherEvent = NULL;
+  }
+}
+
 // hook all functions for currently loaded modules.
 // some of these hooks (as above) will hook LoadLibrary/GetProcAddress, to protect
 void LibraryHooks::EndHookRegistration()
@@ -1192,6 +1522,17 @@ void LibraryHooks::EndHookRegistration()
 
     s_HookData->missedOrdinals = false;
   }
+
+  if(s_HookData->hookAll && !s_HookData->watcherThread)
+  {
+    s_HookData->watcherShutdown = 0;
+    s_HookData->watcherEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if(s_HookData->watcherEvent)
+    {
+      s_HookData->watcherThread = CreateThread(NULL, 0, &Win32HookWatcherThread, NULL, 0,
+                                               &s_HookData->watcherThreadId);
+    }
+  }
 }
 
 void LibraryHooks::Refresh()
@@ -1205,6 +1546,8 @@ void LibraryHooks::ReplayInitialise()
 
 void LibraryHooks::RemoveHooks()
 {
+  StopWin32HookWatcher();
+
   LibraryHooks::RemoveHookCallbacks();
 
   for(auto it = s_InstalledHooks.begin(); it != s_InstalledHooks.end(); ++it)
